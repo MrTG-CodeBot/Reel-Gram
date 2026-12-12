@@ -77,6 +77,7 @@ async def upload_media_to_telegram(
                             caption=caption_text,
                             parse_mode="HTML",
                             reply_markup=reply_markup,
+                            supports_streaming=True,
                             read_timeout=120,
                             write_timeout=300,
                             connect_timeout=60,

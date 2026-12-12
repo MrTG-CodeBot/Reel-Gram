@@ -112,9 +112,11 @@ def _download_via_instagrapi(url: str, cl, direct_url: Optional[str] = None) -> 
         return []
 
     downloaded_files: List[Path] = []
+    media_type = detect_media_type(url)
 
-    # If the DM payload contained a direct CDN URL, fetch it first
-    if direct_url:
+    # For Stories/Highlights, the DM payload's direct CDN URL is the most reliable source.
+    # For Reels/Posts, XMA direct_url can be a muted preview, so only use it as a last resort.
+    if direct_url and media_type in ("story", "highlight"):
         p = None
         if cl:
             try:
@@ -130,9 +132,11 @@ def _download_via_instagrapi(url: str, cl, direct_url: Optional[str] = None) -> 
             return downloaded_files
 
     if not cl:
-        return []
-
-    media_type = detect_media_type(url)
+        if direct_url:
+            p = download_url_to_file(direct_url, output_dir=DOWNLOAD_DIR, prefix="direct_media")
+            if p and Path(p).exists():
+                downloaded_files.append(Path(p))
+        return downloaded_files
 
     try:
         if media_type == "story":
@@ -282,6 +286,11 @@ def _download_via_instagrapi(url: str, cl, direct_url: Optional[str] = None) -> 
     except Exception as e:
         logger.warning(f"instagrapi download failed: {e}")
 
+    if not downloaded_files and direct_url:
+        p = download_url_to_file(direct_url, output_dir=DOWNLOAD_DIR, prefix="direct_fallback")
+        if p and Path(p).exists():
+            downloaded_files.append(Path(p))
+
     return downloaded_files
 
 
@@ -300,7 +309,7 @@ def download_media(
     media_type = detect_media_type(url) or "media"
     logger.info(f"Downloading [{media_type.upper()}]: {url}")
 
-    if direct_url:
+    if direct_url and media_type in ("story", "highlight"):
         direct_files = _download_via_instagrapi(url, cl=cl, direct_url=direct_url)
         if direct_files:
             return direct_files
