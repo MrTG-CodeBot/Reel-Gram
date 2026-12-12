@@ -1098,6 +1098,11 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
                 return
 
             audio_path = await asyncio.to_thread(extract_audio_from_video, video_file, output_format=user_fmt)
+            if not audio_path or not Path(audio_path).exists():
+                for f in files:
+                    clean_file(f)
+                await status_msg.edit_text("❌ Could not extract audio. This reel may not have an audio track.")
+                return
 
             with open(audio_path, "rb") as aud_f:
                 await context.bot.send_audio(
