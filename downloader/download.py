@@ -7,6 +7,7 @@ and direct HTTP streaming fallbacks for authenticated items, stories, and image 
 import os
 import re
 import shutil
+import subprocess
 import time
 import uuid
 import requests
@@ -331,6 +332,54 @@ def _download_via_instaloader(url: str) -> Optional[Path]:
     return None
 
 
+def _ensure_telegram_compatible_audio(files: List[Path]) -> List[Path]:
+    """
+    Converts HE-AAC / non-LC audio tracks in MP4 videos to standard AAC-LC
+    (-c:v copy -c:a aac -movflags +faststart) so Telegram players always play audio.
+    """
+    if not files:
+        return files
+
+    ffmpeg_exe = get_ffmpeg_executable()
+    if not ffmpeg_exe:
+        return files
+
+    processed: List[Path] = []
+    for f in files:
+        if f.suffix.lower() not in {".mp4", ".mkv", ".mov", ".webm"} or not f.exists():
+            processed.append(f)
+            continue
+
+        out_path = f.with_name(f"{f.stem}_tg.mp4")
+        cmd = [
+            ffmpeg_exe, "-y", "-i", str(f),
+            "-c:v", "copy",
+            "-c:a", "aac", "-b:a", "192k",
+            "-movflags", "+faststart",
+            str(out_path)
+        ]
+        try:
+            subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True, timeout=60)
+            if out_path.exists() and out_path.stat().st_size > 0:
+                try:
+                    f.unlink()
+                except Exception:
+                    pass
+                processed.append(out_path)
+                continue
+        except Exception as e:
+            logger.debug(f"Audio compatibility remux skipped for {f.name}: {e}")
+            if out_path.exists():
+                try:
+                    out_path.unlink()
+                except Exception:
+                    pass
+
+        processed.append(f)
+
+    return processed
+
+
 def download_media(
     url: str,
     cl=None,
@@ -342,6 +391,18 @@ def download_media(
     Downloads media from an Instagram URL.
     Returns a list of local Path objects representing downloaded files.
     """
+    files = _download_media_raw(url, cl=cl, direct_url=direct_url, max_retries=max_retries, retry_delay=retry_delay)
+    return _ensure_telegram_compatible_audio(files)
+
+
+def _download_media_raw(
+    url: str,
+    cl=None,
+    direct_url: Optional[str] = None,
+    max_retries: int = 3,
+    retry_delay: int = 2
+) -> List[Path]:
+    """Internal media download implementation before Telegram audio compatibility remuxing."""
     DOWNLOAD_DIR.mkdir(parents=True, exist_ok=True)
     media_type = detect_media_type(url) or "media"
     logger.info(f"Downloading [{media_type.upper()}]: {url}")
