@@ -299,6 +299,73 @@ def _download_via_instagrapi(url: str, cl, direct_url: Optional[str] = None) -> 
     return downloaded_files
 
 
+def _download_via_ddinstagram_saveig(url: str) -> List[Path]:
+    """
+    Fallback downloader using ddinstagram.com (og:video) and saveig.app API.
+    Safely returns [] if either service is unreachable or returns no valid media.
+    """
+    media_urls: List[str] = []
+    dl_headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+    }
+    saveig_headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:105.0) Gecko/20100101 Firefox/105.0",
+        "Accept": "*/*",
+        "Accept-Language": "en-US,en;q=0.5",
+        "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
+        "X-Requested-With": "XMLHttpRequest",
+        "Origin": "https://saveig.app",
+        "Referer": "https://saveig.app/en",
+    }
+
+    try:
+        if "/reel/" in url:
+            dd_url = url.replace("instagram.com", "ddinstagram.com")
+            r = requests.get(dd_url, headers=dl_headers, timeout=8)
+            if r.ok:
+                from bs4 import BeautifulSoup
+                soup = BeautifulSoup(r.text, "html.parser")
+                meta_tag = soup.find("meta", attrs={"property": "og:video"})
+                if meta_tag and meta_tag.get("content"):
+                    content = meta_tag["content"]
+                    media_urls.append(content if content.startswith("http") else f"https://ddinstagram.com{content}")
+    except Exception as e:
+        logger.debug(f"ddinstagram lookup failed for {url}: {e}")
+
+    if not media_urls:
+        try:
+            resp = requests.post(
+                "https://saveig.app/api/ajaxSearch",
+                data={"q": url, "t": "media", "lang": "en"},
+                headers=saveig_headers,
+                timeout=10,
+            )
+            if resp.ok:
+                res = resp.json()
+                media_urls = re.findall(r'href="(https?://[^"]+)"', res.get("data", ""))
+        except Exception as e:
+            logger.debug(f"saveig.app lookup failed for {url}: {e}")
+
+    if not media_urls:
+        return []
+
+    downloaded: List[Path] = []
+    targets = media_urls[:-1] if ("/p/" in url and len(media_urls) > 1) else [media_urls[0]]
+    for m_url in targets:
+        p = download_url_to_file(m_url, output_dir=DOWNLOAD_DIR, prefix="ig_web")
+        if p and p.exists():
+            if p.suffix.lower() in {".mp4", ".mkv", ".webm", ".mov"} and not _has_audio_stream(p):
+                logger.warning(f"ddinstagram/saveig file {p.name} has no audio stream; skipping.")
+                try:
+                    p.unlink()
+                except Exception:
+                    pass
+                continue
+            downloaded.append(p)
+
+    return downloaded
+
+
 def _download_via_instaloader(url: str) -> Optional[Path]:
     """
     Priority downloader for Instagram Reels/Videos/TV posts using instaloader.
@@ -532,6 +599,11 @@ def _download_media_raw(
         files = _download_via_instagrapi(url, cl, direct_url=direct_url)
         if files:
             return files
+
+    # Last-resort web fallback (ddinstagram / saveig.app)
+    web_files = _download_via_ddinstagram_saveig(url)
+    if web_files:
+        return web_files
 
     return []
 
