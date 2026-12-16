@@ -452,7 +452,7 @@ def _download_media_raw(
 
     ffmpeg_path = get_ffmpeg_executable()
     ytdlp_format = (
-        "bestvideo[vcodec^=avc1]+bestaudio[acodec^=mp4a]/bestvideo+bestaudio/best[ext=mp4]/best"
+        "bestvideo[vcodec^=avc1]+bestaudio[acodec^=mp4a]/best[ext=mp4]/best/bestvideo+bestaudio"
         if ffmpeg_path
         else "best[ext=mp4]/best"
     )
