@@ -332,6 +332,24 @@ def _download_via_instaloader(url: str) -> Optional[Path]:
     return None
 
 
+def _has_audio_stream(video_path: Path, ffmpeg_exe: Optional[str] = None) -> bool:
+    """Checks via FFmpeg whether a video file contains at least one audio stream."""
+    exe = ffmpeg_exe or get_ffmpeg_executable()
+    if not exe or not video_path.exists():
+        return True  # Cannot verify; assume audio is present
+    try:
+        res = subprocess.run(
+            [exe, "-i", str(video_path)],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=15,
+        )
+        return "Audio:" in (res.stderr or "")
+    except Exception:
+        return True
+
+
 def _ensure_telegram_compatible_audio(files: List[Path]) -> List[Path]:
     """
     Converts HE-AAC / non-LC audio tracks in MP4 videos to standard AAC-LC
@@ -432,8 +450,14 @@ def _download_media_raw(
         if instaloader_file:
             return [instaloader_file]
 
+    ffmpeg_path = get_ffmpeg_executable()
+    ytdlp_format = (
+        "bestvideo[vcodec^=avc1]+bestaudio[acodec^=mp4a]/bestvideo+bestaudio/best[ext=mp4]/best"
+        if ffmpeg_path
+        else "best[ext=mp4]/best"
+    )
     ydl_opts = {
-        "format": "best[ext=mp4]/best/bestvideo[vcodec^=avc1]+bestaudio[acodec^=mp4a]/bestvideo+bestaudio",
+        "format": ytdlp_format,
         "outtmpl": str(DOWNLOAD_DIR / "%(id)s_%(autonumber)s.%(ext)s"),
         "quiet": True,
         "no_warnings": True,
@@ -442,17 +466,22 @@ def _download_media_raw(
         "socket_timeout": 30,
     }
 
-    ffmpeg_path = get_ffmpeg_executable()
     if ffmpeg_path:
         ydl_opts["ffmpeg_location"] = ffmpeg_path
 
     before_files = set(DOWNLOAD_DIR.iterdir())
+    ytdlp_files: List[Path] = []
 
     for attempt in range(1, max_retries + 1):
         try:
             with yt_dlp.YoutubeDL(ydl_opts) as ydl:
                 info = ydl.extract_info(url, download=True)
                 media_id = info.get("id") if info else None
+                if info:
+                    logger.info(
+                        f"yt-dlp selected format={info.get('format_id')} "
+                        f"vcodec={info.get('vcodec')} acodec={info.get('acodec')}"
+                    )
 
                 after_files = set(DOWNLOAD_DIR.iterdir())
                 new_files = sorted(list(after_files - before_files), key=lambda x: str(x))
@@ -463,7 +492,8 @@ def _download_media_raw(
                 ]
 
                 if valid_media:
-                    return valid_media
+                    ytdlp_files = valid_media
+                    break
 
                 if media_id:
                     matched = [
@@ -471,12 +501,31 @@ def _download_media_raw(
                         if f.is_file() and f.name.startswith(media_id) and f.suffix.lower() in [".mp4", ".mkv", ".webm", ".jpg", ".jpeg", ".png", ".webp"]
                     ]
                     if matched:
-                        return sorted(matched, key=lambda x: str(x))
+                        ytdlp_files = sorted(matched, key=lambda x: str(x))
+                        break
 
         except Exception as e:
             logger.warning(f"yt-dlp attempt {attempt}/{max_retries} failed: {e}")
             if attempt < max_retries:
                 time.sleep(retry_delay)
+
+    if ytdlp_files:
+        video_exts = {".mp4", ".mkv", ".webm", ".mov"}
+        has_silent_video = any(
+            f.suffix.lower() in video_exts and not _has_audio_stream(f, ffmpeg_path)
+            for f in ytdlp_files
+        )
+        if has_silent_video and cl:
+            logger.warning("yt-dlp downloaded a video with NO audio stream; trying instagrapi fallback...")
+            ig_files = _download_via_instagrapi(url, cl, direct_url=direct_url)
+            if ig_files:
+                for old_f in ytdlp_files:
+                    try:
+                        old_f.unlink()
+                    except Exception:
+                        pass
+                return ig_files
+        return ytdlp_files
 
     # Fallback to instagrapi if yt-dlp fails (common for photos and carousels)
     if cl:
