@@ -87,9 +87,52 @@ def extract_audio_from_video(
 
             return output_path
     except subprocess.CalledProcessError as e:
-        logger.error(f"FFmpeg audio extraction failed: {e.stderr.decode('utf-8', errors='ignore')[:200]}")
+        logger.error(f"FFmpeg audio extraction failed: {e.stderr.decode('utf-8', errors='ignore')[-400:]}")
     except Exception as e:
         logger.error(f"Unexpected error during audio extraction: {e}")
+
+    return None
+
+
+def extract_audio_from_url(url: str, output_format: str = "mp3") -> Optional[Path]:
+    """
+    Fallback audio extractor that fetches the audio stream directly from an Instagram URL
+    using yt-dlp (e.g., if the downloaded video lacked audio or local FFmpeg remux failed).
+    """
+    fmt = output_format.lower().strip()
+    if fmt not in FORMAT_EXTENSIONS:
+        fmt = "mp3"
+
+    ffmpeg_exe = get_ffmpeg_executable()
+    unique_id = f"audio_{int(time.time())}_{uuid.uuid4().hex[:6]}"
+    ydl_opts: Dict[str, Any] = {
+        "format": "bestaudio[ext=m4a]/bestaudio/best",
+        "outtmpl": str(DOWNLOAD_DIR / f"{unique_id}.%(ext)s"),
+        "quiet": True,
+        "no_warnings": True,
+        "noplaylist": True,
+    }
+    if ffmpeg_exe:
+        ydl_opts["ffmpeg_location"] = ffmpeg_exe
+        ydl_opts["postprocessors"] = [{
+            "key": "FFmpegExtractAudio",
+            "preferredcodec": fmt if fmt != "m4a" else "m4a",
+            "preferredquality": "256",
+        }]
+
+    try:
+        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+            ydl.extract_info(url, download=True)
+
+        expected = DOWNLOAD_DIR / f"{unique_id}.{fmt}"
+        if expected.exists() and expected.stat().st_size > 0:
+            return expected
+
+        for f in DOWNLOAD_DIR.iterdir():
+            if f.is_file() and f.name.startswith(unique_id) and f.stat().st_size > 0:
+                return f
+    except Exception as e:
+        logger.warning(f"Direct yt-dlp audio extraction failed for {url}: {e}")
 
     return None
 
@@ -299,6 +342,157 @@ def _generate_search_candidates(query: str) -> List[str]:
     return result
 
 
+def _search_ytmusic(
+    query: str,
+    title: Optional[str] = None,
+    artist: Optional[str] = None
+) -> List[Dict[str, Any]]:
+    """
+    Searches YouTube Music via ytmusicapi for official song tracks first,
+    falling back to music videos if no song match is found.
+    Returns candidate dicts with music.youtube.com URLs and metadata.
+    """
+    try:
+        from ytmusicapi import YTMusic
+    except ImportError:
+        logger.debug("ytmusicapi not installed; skipping YouTube Music search.")
+        return []
+
+    search_terms = []
+    if title and artist:
+        search_terms.append(f"{title} {artist}")
+    clean_q = re.sub(r"\s*-\s*(Single|EP|Album|Audio)\b", "", query, flags=re.I).strip()
+    if clean_q and clean_q not in search_terms:
+        search_terms.append(clean_q)
+
+    results: List[Dict[str, Any]] = []
+    seen_ids = set()
+
+    try:
+        ytm = YTMusic()
+        for term in search_terms:
+            for search_filter in ("songs", "videos"):
+                try:
+                    hits = ytm.search(term, filter=search_filter, limit=3) or []
+                    for item in hits:
+                        vid = item.get("videoId")
+                        if not vid or vid in seen_ids:
+                            continue
+                        seen_ids.add(vid)
+                        artists_list = [a.get("name") for a in (item.get("artists") or []) if a.get("name")]
+                        thumbs = item.get("thumbnails") or []
+                        thumb_url = thumbs[-1].get("url") if thumbs else None
+                        alb = item.get("album")
+                        album_name = alb.get("name") if isinstance(alb, dict) else None
+                        results.append({
+                            "url": f"https://music.youtube.com/watch?v={vid}",
+                            "title": item.get("title"),
+                            "artist": ", ".join(artists_list) if artists_list else None,
+                            "album": album_name,
+                            "duration": item.get("duration_seconds") or 0,
+                            "thumbnail": thumb_url,
+                        })
+                    if results:
+                        return results
+                except Exception as fe:
+                    logger.debug(f"YTMusic search ({search_filter}) failed for '{term}': {fe}")
+    except Exception as e:
+        logger.warning(f"YTMusic initialization/search error: {e}")
+
+    return results
+
+
+def _download_track_from_url(
+    target_url: str,
+    fmt: str,
+    unique_id: str,
+    ydl_opts: Dict[str, Any],
+    query: str,
+    title: Optional[str] = None,
+    artist: Optional[str] = None,
+    album: Optional[str] = None,
+    cover_url: Optional[str] = None,
+    entry_meta: Optional[Dict[str, Any]] = None,
+) -> Optional[Dict[str, Any]]:
+    """Downloads a single track URL using ytmdl first, then yt-dlp fallback."""
+    entry = entry_meta or {}
+
+    if "youtube.com" in target_url or "youtu.be" in target_url:
+        ytmdl_file = download_song_with_ytmdl(
+            target_url=target_url,
+            output_format=fmt,
+            title=title,
+            artist=artist,
+            album=album,
+            base_filename=unique_id
+        )
+        if ytmdl_file and ytmdl_file.exists() and ytmdl_file.stat().st_size > 0:
+            track_title = title or entry.get("title") or query
+            artist_name = artist or entry.get("uploader") or entry.get("artist") or "Unknown Artist"
+            duration = entry.get("duration", 0)
+
+            try:
+                if fmt == "mp3":
+                    from mutagen.mp3 import MP3
+                    m_aud = MP3(str(ytmdl_file))
+                    if m_aud.info and m_aud.info.length:
+                        duration = int(m_aud.info.length)
+                    has_cover = any(k.startswith("APIC") for k in m_aud.tags.keys()) if m_aud.tags else False
+                    if not has_cover and cover_url:
+                        _download_and_embed_artwork(ytmdl_file, cover_url, fmt)
+                elif fmt == "m4a":
+                    from mutagen.mp4 import MP4
+                    m_aud = MP4(str(ytmdl_file))
+                    if m_aud.info and m_aud.info.length:
+                        duration = int(m_aud.info.length)
+                    has_cover = bool(m_aud.get("covr"))
+                    if not has_cover and cover_url:
+                        _download_and_embed_artwork(ytmdl_file, cover_url, fmt)
+            except Exception as me:
+                logger.debug(f"Mutagen post-processing check: {me}")
+
+            logger.info(f"Song downloaded & tagged via ytmdl: {ytmdl_file.name}")
+            return {
+                "file_path": ytmdl_file,
+                "title": track_title,
+                "artist": artist_name,
+                "duration": int(duration) if duration else 0,
+                "thumbnail_url": cover_url or entry.get("thumbnail")
+            }
+
+    with yt_dlp.YoutubeDL(ydl_opts) as dl_ydl:
+        dl_info = dl_ydl.extract_info(target_url, download=True)
+        if not dl_info:
+            return None
+
+        track_title = title or dl_info.get("track") or dl_info.get("title") or entry.get("title") or query
+        artist_name = artist or dl_info.get("artist") or dl_info.get("uploader") or entry.get("artist") or entry.get("uploader") or "Unknown Artist"
+        duration = dl_info.get("duration") or entry.get("duration", 0)
+        thumbnail_url = cover_url or dl_info.get("thumbnail") or entry.get("thumbnail")
+
+        expected_file = DOWNLOAD_DIR / f"{unique_id}.{fmt}"
+        if not expected_file.exists():
+            for f in DOWNLOAD_DIR.iterdir():
+                if f.name.startswith(unique_id):
+                    expected_file = f
+                    break
+
+        if expected_file.exists() and expected_file.stat().st_size > 0:
+            if thumbnail_url and fmt in ("mp3", "m4a"):
+                _download_and_embed_artwork(expected_file, thumbnail_url, fmt)
+
+            logger.info(f"Full song downloaded successfully from '{target_url}': {expected_file.name}")
+            return {
+                "file_path": expected_file,
+                "title": track_title,
+                "artist": artist_name,
+                "duration": int(duration) if duration else 0,
+                "thumbnail_url": thumbnail_url
+            }
+
+    return None
+
+
 def download_full_song_by_query(
     query: str,
     output_format: str = "mp3",
@@ -308,9 +502,8 @@ def download_full_song_by_query(
     cover_url: Optional[str] = None
 ) -> Optional[Dict[str, Any]]:
     """
-    Searches and downloads the full song across YouTube and SoundCloud.
-    Leverages ytmdl to automatically fetch & embed metadata from Spotify, iTunes, and Gaana.
-    Falls back to yt-dlp with mobile player clients and mutagen tagging if ytmdl is unavailable.
+    Searches and downloads the full song, prioritizing YouTube Music (ytmusicapi)
+    and falling back to yt-dlp / SoundCloud search candidates.
     Returns a dictionary containing the downloaded file path and track metadata.
     """
     fmt = output_format.lower().strip()
@@ -324,8 +517,6 @@ def download_full_song_by_query(
         title = title or parts[1].strip()
 
     ffmpeg_exe = get_ffmpeg_executable()
-    candidates = _generate_search_candidates(query)
-
     unique_id = f"song_{int(time.time())}_{uuid.uuid4().hex[:6]}"
     out_tmpl = str(DOWNLOAD_DIR / f"{unique_id}.%(ext)s")
 
@@ -371,10 +562,39 @@ def download_full_song_by_query(
 
     bot_blocked = False
 
+    # Priority 1: YouTube Music (ytmusicapi -> music.youtube.com)
+    ytm_matches = _search_ytmusic(query, title=title, artist=artist)
+    for ytm_entry in ytm_matches:
+        ytm_url = ytm_entry.get("url")
+        if not ytm_url:
+            continue
+        logger.info(f"Trying YouTube Music track: {ytm_url} ({ytm_entry.get('title')})")
+        try:
+            res = _download_track_from_url(
+                target_url=ytm_url,
+                fmt=fmt,
+                unique_id=unique_id,
+                ydl_opts=ydl_opts,
+                query=query,
+                title=title or ytm_entry.get("title"),
+                artist=artist or ytm_entry.get("artist"),
+                album=album or ytm_entry.get("album"),
+                cover_url=cover_url or ytm_entry.get("thumbnail"),
+                entry_meta=ytm_entry,
+            )
+            if res:
+                return res
+        except Exception as e:
+            err_msg = str(e)
+            if "Sign in to confirm" in err_msg or "429" in err_msg:
+                bot_blocked = True
+            logger.warning(f"YouTube Music attempt failed for '{ytm_url}': {e}")
+
+    # Priority 2: yt-dlp / SoundCloud search fallback
+    candidates = _generate_search_candidates(query)
     for candidate in candidates:
         logger.info(f"Searching track with candidate: '{candidate}'")
         try:
-            # Phase 1: Query metadata first without downloading to pick the single best URL
             with yt_dlp.YoutubeDL(search_opts) as search_ydl:
                 info = search_ydl.extract_info(candidate, download=False)
                 if not info:
@@ -390,81 +610,20 @@ def download_full_song_by_query(
                 if not target_url:
                     continue
 
-            # Phase 2: If ytmdl is available and target is a YouTube track, attempt ytmdl download
-            if ("youtube.com" in target_url or "youtu.be" in target_url):
-                ytmdl_file = download_song_with_ytmdl(
-                    target_url=target_url,
-                    output_format=fmt,
-                    title=title,
-                    artist=artist,
-                    album=album,
-                    base_filename=unique_id
-                )
-                if ytmdl_file and ytmdl_file.exists() and ytmdl_file.stat().st_size > 0:
-                    track_title = title or entry.get("title") or query
-                    artist_name = artist or entry.get("uploader") or "Unknown Artist"
-                    duration = entry.get("duration", 0)
-
-                    # Check tags & cover with mutagen
-                    try:
-                        if fmt == "mp3":
-                            from mutagen.mp3 import MP3
-                            m_aud = MP3(str(ytmdl_file))
-                            if m_aud.info and m_aud.info.length:
-                                duration = int(m_aud.info.length)
-                            has_cover = any(k.startswith("APIC") for k in m_aud.tags.keys()) if m_aud.tags else False
-                            if not has_cover and cover_url:
-                                _download_and_embed_artwork(ytmdl_file, cover_url, fmt)
-                        elif fmt == "m4a":
-                            from mutagen.mp4 import MP4
-                            m_aud = MP4(str(ytmdl_file))
-                            if m_aud.info and m_aud.info.length:
-                                duration = int(m_aud.info.length)
-                            has_cover = bool(m_aud.get("covr"))
-                            if not has_cover and cover_url:
-                                _download_and_embed_artwork(ytmdl_file, cover_url, fmt)
-                    except Exception as me:
-                        logger.debug(f"Mutagen post-processing check: {me}")
-
-                    logger.info(f"Song downloaded & tagged via ytmdl: {ytmdl_file.name}")
-                    return {
-                        "file_path": ytmdl_file,
-                        "title": track_title,
-                        "artist": artist_name,
-                        "duration": int(duration) if duration else 0,
-                        "thumbnail_url": cover_url or entry.get("thumbnail")
-                    }
-
-            # Phase 3: Fallback to yt-dlp direct audio download
-            with yt_dlp.YoutubeDL(ydl_opts) as dl_ydl:
-                dl_info = dl_ydl.extract_info(target_url, download=True)
-                if not dl_info:
-                    continue
-
-                track_title = title or dl_info.get("track") or dl_info.get("title") or entry.get("title") or query
-                artist_name = artist or dl_info.get("artist") or dl_info.get("uploader") or entry.get("uploader") or "Unknown Artist"
-                duration = dl_info.get("duration") or entry.get("duration", 0)
-                thumbnail_url = cover_url or dl_info.get("thumbnail") or entry.get("thumbnail")
-
-                expected_file = DOWNLOAD_DIR / f"{unique_id}.{fmt}"
-                if not expected_file.exists():
-                    for f in DOWNLOAD_DIR.iterdir():
-                        if f.name.startswith(unique_id):
-                            expected_file = f
-                            break
-
-                if expected_file.exists() and expected_file.stat().st_size > 0:
-                    if thumbnail_url and fmt in ("mp3", "m4a"):
-                        _download_and_embed_artwork(expected_file, thumbnail_url, fmt)
-
-                    logger.info(f"Full song downloaded successfully via '{candidate}': {expected_file.name}")
-                    return {
-                        "file_path": expected_file,
-                        "title": track_title,
-                        "artist": artist_name,
-                        "duration": int(duration) if duration else 0,
-                        "thumbnail_url": thumbnail_url
-                    }
+            res = _download_track_from_url(
+                target_url=target_url,
+                fmt=fmt,
+                unique_id=unique_id,
+                ydl_opts=ydl_opts,
+                query=query,
+                title=title,
+                artist=artist,
+                album=album,
+                cover_url=cover_url,
+                entry_meta=entry,
+            )
+            if res:
+                return res
         except Exception as e:
             err_msg = str(e)
             if "Sign in to confirm you’re not a bot" in err_msg or "Sign in to confirm" in err_msg or "429" in err_msg:
@@ -480,7 +639,7 @@ def download_full_song_by_query(
                 "⚠️ <b>YouTube Bot Verification Triggered</b>\n\n"
                 "YouTube has rate-limited requests from this server (HTTP 429 / Sign in to confirm you're not a bot).\n\n"
                 "<b>How to fix:</b>\n"
-                "1. Export your YouTube cookies using the <b>Get cookies.txt LOCALLY</b> extension.\n"
+                "1. Export your YouTube cookies using the <b>Cookie-Editor</b> extension (Export as Netscape).\n"
                 "2. Add the cookie contents to your server's <code>YOUTUBE_COOKIES</code> environment variable (or upload <code>cookies.txt</code>)."
             )
         }

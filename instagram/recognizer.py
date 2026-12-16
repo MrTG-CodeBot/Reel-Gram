@@ -48,54 +48,60 @@ def extract_audio_slice(input_path: Path, start_seconds: int = 0, duration_secon
     return None
 
 
+def _parse_shazam_track(track: Dict[str, Any]) -> Dict[str, Any]:
+    """Extracts normalized song metadata from a Shazam track payload."""
+    title = track.get("title") or "Unknown Title"
+    artist = track.get("subtitle") or "Unknown Artist"
+
+    images = track.get("images") or {}
+    cover_url = images.get("coverarthq") or images.get("coverart")
+
+    album = None
+    for s in (track.get("sections") or []):
+        if s.get("type") == "SONG":
+            for item in s.get("metadata", []):
+                if item.get("title", "").lower() == "album":
+                    album = item.get("text")
+                    break
+
+    genre = track.get("genres", {}).get("primary")
+    return {
+        "title": title,
+        "artist": artist,
+        "album": album,
+        "genre": genre,
+        "cover_url": cover_url,
+        "cover_art_url": cover_url,
+        "shazam_url": track.get("url")
+    }
+
+
 async def identify_song_from_file(file_path: Path) -> Optional[Dict[str, Any]]:
     """
     Asynchronously identifies a song from an audio or video file using Shazam.
-    Employs multi-offset sampling (0s, then 8s) to skip vocal hooks, dialogue, or silence.
-    Returns song title, artist, album, cover art URL, and genres.
+    Employs multi-offset sampling (0s, then 8s) to skip vocal hooks, dialogue, or silence,
+    and falls back to recognizing the file directly if FFmpeg slicing is unavailable.
     """
     if not file_path or not file_path.exists():
         return None
 
     shazam = Shazam()
     offsets = [0, 8]
+    sliced_any = False
 
     for offset in offsets:
         slice_path = extract_audio_slice(file_path, start_seconds=offset, duration_seconds=12)
         if not slice_path:
             continue
 
+        sliced_any = True
         try:
             data = await shazam.recognize(str(slice_path))
             track = data.get("track")
             if track:
-                title = track.get("title") or "Unknown Title"
-                artist = track.get("subtitle") or "Unknown Artist"
-
-                images = track.get("images") or {}
-                cover_url = images.get("coverarthq") or images.get("coverart")
-
-                album = None
-                sections = track.get("sections") or []
-                for s in sections:
-                    if s.get("type") == "SONG":
-                        for item in s.get("metadata", []):
-                            if item.get("title", "").lower() == "album":
-                                album = item.get("text")
-                                break
-
-                genre = track.get("genres", {}).get("primary")
-
-                logger.info(f"Song identified at offset {offset}s: '{title}' by '{artist}' (Album: {album})")
-                return {
-                    "title": title,
-                    "artist": artist,
-                    "album": album,
-                    "genre": genre,
-                    "cover_url": cover_url,
-                    "cover_art_url": cover_url,
-                    "shazam_url": track.get("url")
-                }
+                parsed = _parse_shazam_track(track)
+                logger.info(f"Song identified at offset {offset}s: '{parsed['title']}' by '{parsed['artist']}' (Album: {parsed['album']})")
+                return parsed
         except Exception as e:
             logger.warning(f"Shazam recognition error at offset {offset}s: {e}")
         finally:
@@ -104,6 +110,18 @@ async def identify_song_from_file(file_path: Path) -> Optional[Dict[str, Any]]:
                     slice_path.unlink()
                 except Exception:
                     pass
+
+    # Fallback: try direct Shazam recognition on the media file itself if slicing failed
+    if not sliced_any:
+        try:
+            data = await shazam.recognize(str(file_path))
+            track = data.get("track")
+            if track:
+                parsed = _parse_shazam_track(track)
+                logger.info(f"Song identified directly: '{parsed['title']}' by '{parsed['artist']}'")
+                return parsed
+        except Exception as e:
+            logger.warning(f"Direct Shazam recognition failed: {e}")
 
     return None
 

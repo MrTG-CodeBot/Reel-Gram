@@ -35,7 +35,7 @@ from database.models import (
     get_reel_url_by_code,
     get_user_full_profile
 )
-from downloader.audio import extract_audio_from_video, download_full_song_by_query
+from downloader.audio import extract_audio_from_video, extract_audio_from_url, download_full_song_by_query
 from downloader.download import download_media
 from downloader.cleaner import clean_file
 from downloader.validator import extract_instagram_url_from_text
@@ -1102,6 +1102,8 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
 
             audio_path = await asyncio.to_thread(extract_audio_from_video, video_file, output_format=user_fmt)
             if not audio_path or not Path(audio_path).exists():
+                audio_path = await asyncio.to_thread(extract_audio_from_url, url, output_format=user_fmt)
+            if not audio_path or not Path(audio_path).exists():
                 for f in files:
                     clean_file(f)
                 await status_msg.edit_text("❌ Could not extract audio. This reel may not have an audio track.")
@@ -1188,6 +1190,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
                 caption += f"• <b>Genre:</b> {html.escape(genre)}\n"
 
             song_keyboard = InlineKeyboardMarkup([
+                [InlineKeyboardButton("⬇️ Download Full Song", callback_data=f"dl_song:{token}")],
                 [InlineKeyboardButton("🔙 Back to Menu", callback_data="show_start")]
             ])
 
