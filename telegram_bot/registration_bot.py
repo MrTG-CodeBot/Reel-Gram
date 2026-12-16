@@ -1284,6 +1284,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             parse_mode="HTML"
         )
         try:
+            logger.info(f"dl_song started: query='{query_str}', fmt={user_fmt}, chat_id={chat_id}")
             song_res = await asyncio.to_thread(
                 download_full_song_by_query,
                 query_str,
@@ -1293,6 +1294,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
                 album=album_meta,
                 cover_url=cover_meta
             )
+            logger.info(f"dl_song download finished: result={bool(song_res)}")
             if not song_res:
                 await status_msg.edit_text("❌ Could not download the full song. Track may be unavailable.")
                 return

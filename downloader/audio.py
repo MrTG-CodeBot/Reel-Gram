@@ -4,6 +4,7 @@ Extracts audio tracks from video files using FFmpeg, downloads full songs via yt
 and embeds metadata and album artwork tags.
 """
 
+import gc
 import os
 import re
 import sys
@@ -567,6 +568,7 @@ def download_full_song_by_query(
         search_opts["proxy"] = proxy
 
     bot_blocked = False
+    gc.collect()
 
     # Priority 1: YouTube Music (ytmusicapi -> music.youtube.com)
     ytm_matches = _search_ytmusic(query, title=title, artist=artist)
@@ -596,8 +598,8 @@ def download_full_song_by_query(
                 bot_blocked = True
             logger.warning(f"YouTube Music attempt failed for '{ytm_url}': {e}")
 
-    # Priority 2: yt-dlp / SoundCloud search fallback
-    candidates = _generate_search_candidates(query)
+    # Priority 2: yt-dlp / SoundCloud search fallback (capped to avoid memory/time spikes)
+    candidates = _generate_search_candidates(query)[:3]
     for candidate in candidates:
         logger.info(f"Searching track with candidate: '{candidate}'")
         try:
@@ -651,4 +653,5 @@ def download_full_song_by_query(
         }
 
     logger.warning(f"All search candidates exhausted for query: '{query}'")
+    gc.collect()
     return None
