@@ -5,15 +5,19 @@ and direct HTTP streaming fallbacks for authenticated items, stories, and image 
 """
 
 import os
+import re
 import shutil
 import time
 import uuid
 import requests
+import instaloader
 from pathlib import Path
 from typing import Optional, List, Union
 import yt_dlp
 from config import DOWNLOAD_DIR, logger
 from downloader.validator import detect_media_type, extract_media_code, extract_story_details
+
+_instaloader_instance = instaloader.Instaloader()
 
 
 def get_ffmpeg_executable() -> Optional[str]:
@@ -294,6 +298,39 @@ def _download_via_instagrapi(url: str, cl, direct_url: Optional[str] = None) -> 
     return downloaded_files
 
 
+def _download_via_instaloader(url: str) -> Optional[Path]:
+    """
+    Priority downloader for Instagram Reels/Videos/TV posts using instaloader.
+    Returns the downloaded file Path if successful, or None on any error so the
+    caller can fall back to yt-dlp / instagrapi.
+    """
+    try:
+        match = re.search(r"/(?:reels?|p|tv)/([\w-]+)", url)
+        if not match:
+            return None
+
+        shortcode = match.group(1)
+        post = instaloader.Post.from_shortcode(_instaloader_instance.context, shortcode)
+        if not post.is_video or not post.video_url:
+            return None
+
+        filename = DOWNLOAD_DIR / f"{shortcode}_{int(time.time())}_{uuid.uuid4().hex[:6]}.mp4"
+        with requests.get(post.video_url, stream=True, timeout=60) as r:
+            r.raise_for_status()
+            with open(filename, "wb") as f:
+                for chunk in r.iter_content(1024 * 1024):
+                    if chunk:
+                        f.write(chunk)
+
+        if filename.exists() and filename.stat().st_size > 0:
+            logger.info(f"Instaloader download succeeded: {filename.name} ({filename.stat().st_size} bytes)")
+            return filename
+    except Exception as e:
+        logger.warning(f"Instaloader download failed for {url}, falling back to yt-dlp: {e}")
+
+    return None
+
+
 def download_media(
     url: str,
     cl=None,
@@ -318,6 +355,12 @@ def download_media(
         files = _download_via_instagrapi(url, cl)
         if files:
             return files
+
+    # Priority: instaloader for reels/posts/tv videos, falling back to yt-dlp on any error
+    if media_type not in ("story", "highlight"):
+        instaloader_file = _download_via_instaloader(url)
+        if instaloader_file:
+            return [instaloader_file]
 
     ydl_opts = {
         "format": "best[ext=mp4]/best/bestvideo[vcodec^=avc1]+bestaudio[acodec^=mp4a]/bestvideo+bestaudio",
