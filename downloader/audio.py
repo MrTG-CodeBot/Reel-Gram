@@ -247,6 +247,46 @@ def download_song_with_ytmdl(
     return None
 
 
+def _embed_text_metadata(
+    audio_path: Path,
+    fmt: str,
+    title: Optional[str] = None,
+    artist: Optional[str] = None,
+    album: Optional[str] = None,
+) -> None:
+    """Embeds title, artist, and album tags into MP3 or M4A files using mutagen."""
+    try:
+        if fmt == "mp3":
+            from mutagen.mp3 import MP3
+            from mutagen.id3 import ID3, TIT2, TPE1, TALB, error
+
+            audio = MP3(str(audio_path), ID3=ID3)
+            try:
+                audio.add_tags()
+            except error:
+                pass
+            if title:
+                audio.tags.add(TIT2(encoding=3, text=title))
+            if artist:
+                audio.tags.add(TPE1(encoding=3, text=artist))
+            if album:
+                audio.tags.add(TALB(encoding=3, text=album))
+            audio.save()
+        elif fmt == "m4a":
+            from mutagen.mp4 import MP4
+
+            audio = MP4(str(audio_path))
+            if title:
+                audio["\xa9nam"] = [title]
+            if artist:
+                audio["\xa9ART"] = [artist]
+            if album:
+                audio["\xa9alb"] = [album]
+            audio.save()
+    except Exception as e:
+        logger.debug(f"Could not embed text metadata into {audio_path.name}: {e}")
+
+
 def _embed_artwork(audio_path: Path, thumbnail_path: Path, fmt: str) -> None:
     """Embeds album art into MP3 or M4A files using mutagen."""
     try:
@@ -414,51 +454,8 @@ def _download_track_from_url(
     cover_url: Optional[str] = None,
     entry_meta: Optional[Dict[str, Any]] = None,
 ) -> Optional[Dict[str, Any]]:
-    """Downloads a single track URL using ytmdl first, then yt-dlp fallback."""
+    """Downloads a single track URL in-process via yt-dlp and tags it with mutagen."""
     entry = entry_meta or {}
-
-    if "youtube.com" in target_url or "youtu.be" in target_url:
-        ytmdl_file = download_song_with_ytmdl(
-            target_url=target_url,
-            output_format=fmt,
-            title=title,
-            artist=artist,
-            album=album,
-            base_filename=unique_id
-        )
-        if ytmdl_file and ytmdl_file.exists() and ytmdl_file.stat().st_size > 0:
-            track_title = title or entry.get("title") or query
-            artist_name = artist or entry.get("uploader") or entry.get("artist") or "Unknown Artist"
-            duration = entry.get("duration", 0)
-
-            try:
-                if fmt == "mp3":
-                    from mutagen.mp3 import MP3
-                    m_aud = MP3(str(ytmdl_file))
-                    if m_aud.info and m_aud.info.length:
-                        duration = int(m_aud.info.length)
-                    has_cover = any(k.startswith("APIC") for k in m_aud.tags.keys()) if m_aud.tags else False
-                    if not has_cover and cover_url:
-                        _download_and_embed_artwork(ytmdl_file, cover_url, fmt)
-                elif fmt == "m4a":
-                    from mutagen.mp4 import MP4
-                    m_aud = MP4(str(ytmdl_file))
-                    if m_aud.info and m_aud.info.length:
-                        duration = int(m_aud.info.length)
-                    has_cover = bool(m_aud.get("covr"))
-                    if not has_cover and cover_url:
-                        _download_and_embed_artwork(ytmdl_file, cover_url, fmt)
-            except Exception as me:
-                logger.debug(f"Mutagen post-processing check: {me}")
-
-            logger.info(f"Song downloaded & tagged via ytmdl: {ytmdl_file.name}")
-            return {
-                "file_path": ytmdl_file,
-                "title": track_title,
-                "artist": artist_name,
-                "duration": int(duration) if duration else 0,
-                "thumbnail_url": cover_url or entry.get("thumbnail")
-            }
 
     with yt_dlp.YoutubeDL(ydl_opts) as dl_ydl:
         dl_info = dl_ydl.extract_info(target_url, download=True)
@@ -467,6 +464,7 @@ def _download_track_from_url(
 
         track_title = title or dl_info.get("track") or dl_info.get("title") or entry.get("title") or query
         artist_name = artist or dl_info.get("artist") or dl_info.get("uploader") or entry.get("artist") or entry.get("uploader") or "Unknown Artist"
+        album_name = album or dl_info.get("album") or entry.get("album")
         duration = dl_info.get("duration") or entry.get("duration", 0)
         thumbnail_url = cover_url or dl_info.get("thumbnail") or entry.get("thumbnail")
 
@@ -478,8 +476,16 @@ def _download_track_from_url(
                     break
 
         if expected_file.exists() and expected_file.stat().st_size > 0:
-            if thumbnail_url and fmt in ("mp3", "m4a"):
-                _download_and_embed_artwork(expected_file, thumbnail_url, fmt)
+            if fmt in ("mp3", "m4a"):
+                _embed_text_metadata(
+                    expected_file,
+                    fmt,
+                    title=track_title,
+                    artist=artist_name,
+                    album=album_name,
+                )
+                if thumbnail_url:
+                    _download_and_embed_artwork(expected_file, thumbnail_url, fmt)
 
             logger.info(f"Full song downloaded successfully from '{target_url}': {expected_file.name}")
             return {
