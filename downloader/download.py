@@ -391,6 +391,16 @@ def _download_via_instaloader(url: str) -> Optional[Path]:
                         f.write(chunk)
 
         if filename.exists() and filename.stat().st_size > 0:
+            if not _has_audio_stream(filename):
+                logger.warning(
+                    f"Instaloader downloaded {filename.name} ({filename.stat().st_size} bytes) "
+                    "with NO audio stream; falling back to yt-dlp/instagrapi."
+                )
+                try:
+                    filename.unlink()
+                except Exception:
+                    pass
+                return None
             logger.info(f"Instaloader download succeeded: {filename.name} ({filename.stat().st_size} bytes)")
             return filename
     except Exception as e:
