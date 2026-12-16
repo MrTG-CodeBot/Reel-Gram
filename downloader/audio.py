@@ -536,6 +536,8 @@ def download_full_song_by_query(
         "quiet": True,
         "no_warnings": True,
         "noplaylist": True,
+        "socket_timeout": 15,
+        "retries": 1,
         "postprocessors": [
             {
                 "key": "FFmpegExtractAudio",
@@ -561,6 +563,8 @@ def download_full_song_by_query(
         "no_warnings": True,
         "noplaylist": True,
         "extract_flat": True,
+        "socket_timeout": 15,
+        "retries": 1,
     }
     if cookiefile:
         search_opts["cookiefile"] = cookiefile
@@ -571,7 +575,7 @@ def download_full_song_by_query(
     gc.collect()
 
     # Priority 1: YouTube Music (ytmusicapi -> music.youtube.com)
-    ytm_matches = _search_ytmusic(query, title=title, artist=artist)
+    ytm_matches = _search_ytmusic(query, title=title, artist=artist)[:1]
     for ytm_entry in ytm_matches:
         ytm_url = ytm_entry.get("url")
         if not ytm_url:
@@ -594,12 +598,13 @@ def download_full_song_by_query(
                 return res
         except Exception as e:
             err_msg = str(e)
-            if "Sign in to confirm" in err_msg or "429" in err_msg:
+            if "Sign in to confirm" in err_msg or "429" in err_msg or "Failed to extract any player response" in err_msg:
                 bot_blocked = True
             logger.warning(f"YouTube Music attempt failed for '{ytm_url}': {e}")
+        gc.collect()
 
     # Priority 2: yt-dlp / SoundCloud search fallback (capped to avoid memory/time spikes)
-    candidates = _generate_search_candidates(query)[:3]
+    candidates = _generate_search_candidates(query)[:2]
     for candidate in candidates:
         logger.info(f"Searching track with candidate: '{candidate}'")
         try:
@@ -634,10 +639,10 @@ def download_full_song_by_query(
                 return res
         except Exception as e:
             err_msg = str(e)
-            if "Sign in to confirm you’re not a bot" in err_msg or "Sign in to confirm" in err_msg or "429" in err_msg:
+            if "Sign in to confirm" in err_msg or "429" in err_msg or "Failed to extract any player response" in err_msg:
                 bot_blocked = True
             logger.warning(f"Candidate '{candidate}' attempt failed: {e}")
-            continue
+        gc.collect()
 
     if bot_blocked and not cookiefile:
         logger.warning(f"All search candidates exhausted due to YouTube bot/429 block for query: '{query}'")
