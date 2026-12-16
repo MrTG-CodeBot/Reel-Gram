@@ -38,6 +38,8 @@ from database.models import (
 from downloader.audio import extract_audio_from_video, download_full_song_by_query
 from downloader.download import download_media
 from downloader.cleaner import clean_file
+from downloader.validator import extract_instagram_url_from_text
+from telegram_bot.uploader import upload_media_to_telegram
 from instagram.recognizer import identify_song_from_file
 from config import (
     TELEGRAM_BOT_TOKEN,
@@ -1085,7 +1087,8 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             parse_mode="HTML"
         )
         try:
-            files = await asyncio.to_thread(download_media, url)
+            ig_client = context.bot_data.get("instagram_client")
+            files = await asyncio.to_thread(download_media, url, cl=ig_client)
             if not files:
                 await status_msg.edit_text("❌ Could not download media to extract audio.")
                 return
@@ -1130,7 +1133,8 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             parse_mode="HTML"
         )
         try:
-            files = await asyncio.to_thread(download_media, url)
+            ig_client = context.bot_data.get("instagram_client")
+            files = await asyncio.to_thread(download_media, url, cl=ig_client)
             if not files:
                 await status_msg.edit_text("❌ Could not download media to identify song.")
                 return
@@ -1380,6 +1384,66 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
                 parse_mode="HTML"
             )
 
+async def handle_instagram_link_message(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    ig_url: str,
+) -> None:
+    """Downloads an Instagram Reel, Story, Highlight, or Post link sent in PM or group."""
+    if not update.effective_chat or not update.message:
+        return
+
+    chat_id = str(update.effective_chat.id)
+    is_private = update.effective_chat.type == "private"
+
+    if is_private and update.effective_user:
+        if not await is_user_subscribed(update.effective_user.id, context):
+            await send_force_sub_message(update, context)
+            return
+
+    status_msg = await update.message.reply_text(
+        "⏳ <b>Downloading Instagram media...</b>",
+        parse_mode="HTML",
+    )
+
+    files: List[Path] = []
+    try:
+        ig_client = context.bot_data.get("instagram_client")
+        files = await asyncio.to_thread(download_media, ig_url, cl=ig_client)
+        if not files:
+            await status_msg.edit_text(
+                "❌ Could not download media. The link may be private, expired, or unavailable."
+            )
+            return
+
+        await upload_media_to_telegram(files, ig_url, chat_id=chat_id)
+        try:
+            await status_msg.delete()
+        except Exception:
+            pass
+    except Exception as e:
+        logger.error(f"Error downloading Instagram link {ig_url} for chat {chat_id}: {e}", exc_info=True)
+        try:
+            await status_msg.edit_text("❌ Failed to download or send the Instagram media.")
+        except Exception:
+            pass
+    finally:
+        if files:
+            clean_file(files)
+
+
+async def handle_group_text_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Listens for Instagram links in group/supergroup chats and downloads them."""
+    if not update.message or not update.effective_chat:
+        return
+
+    raw_text = update.message.text or update.message.caption or ""
+    ig_url = extract_instagram_url_from_text(raw_text)
+    if ig_url:
+        logger.info(f"Instagram link detected in group TG={update.effective_chat.id}: {ig_url}")
+        await handle_instagram_link_message(update, context, ig_url)
+
+
 async def handle_text_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not update.effective_user or not update.effective_chat or not update.message:
         return
@@ -1397,6 +1461,12 @@ async def handle_text_message(update: Update, context: ContextTypes.DEFAULT_TYPE
         return
 
     text = update.message.text.strip()
+    ig_url = extract_instagram_url_from_text(text)
+    if ig_url:
+        logger.info(f"Instagram link detected in PM TG={chat_id}: {ig_url}")
+        await handle_instagram_link_message(update, context, ig_url)
+        return
+
     # Instagram username validation: alphanumeric, periods, underscores, 1-30 chars
     username_clean = text.lower().replace("@", "").strip().strip(".")
     
@@ -1417,6 +1487,13 @@ async def handle_non_text_message(update: Update, context: ContextTypes.DEFAULT_
     if chat_id in _broadcast_mode and is_admin(user_id):
         del _broadcast_mode[chat_id]
         await execute_broadcast(update, context)
+        return
+
+    caption = update.message.caption or ""
+    ig_url = extract_instagram_url_from_text(caption)
+    if ig_url:
+        logger.info(f"Instagram link detected in PM caption TG={chat_id}: {ig_url}")
+        await handle_instagram_link_message(update, context, ig_url)
 
 async def execute_broadcast(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Copies the owner's message to all tracked users."""
@@ -1456,10 +1533,11 @@ async def execute_broadcast(update: Update, context: ContextTypes.DEFAULT_TYPE) 
     )
 
 class RegistrationBot:
-    def __init__(self):
+    def __init__(self, instagram_client=None):
         self.app = None
         self.thread = None
         self._loop = None
+        self.instagram_client = instagram_client
 
     def start(self) -> None:
         self.thread = threading.Thread(target=self._run, name="TelegramRegistrationBot")
@@ -1472,6 +1550,7 @@ class RegistrationBot:
         asyncio.set_event_loop(self._loop)
         
         self.app = Application.builder().token(TELEGRAM_BOT_TOKEN).build()
+        self.app.bot_data["instagram_client"] = self.instagram_client
         self.app.add_handler(CommandHandler("start", start_cmd))
         self.app.add_handler(CommandHandler("help", help_cmd))
         self.app.add_handler(CommandHandler("developer", developer_cmd))
@@ -1487,6 +1566,12 @@ class RegistrationBot:
         self.app.add_handler(CommandHandler("cancel", cancel_cmd))
         self.app.add_handler(CallbackQueryHandler(handle_callback))
         self.app.add_handler(MessageHandler(filters.ChatType.PRIVATE & filters.TEXT & ~filters.COMMAND, handle_text_message))
+        self.app.add_handler(
+            MessageHandler(
+                (filters.ChatType.GROUP | filters.ChatType.SUPERGROUP) & (filters.TEXT | filters.CAPTION) & ~filters.COMMAND,
+                handle_group_text_message,
+            )
+        )
         # Handler for non-text messages (photos, videos, etc.) for broadcast in private chat
         self.app.add_handler(MessageHandler(filters.ChatType.PRIVATE & ~filters.TEXT & ~filters.COMMAND, handle_non_text_message))
         

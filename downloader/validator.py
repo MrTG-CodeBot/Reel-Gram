@@ -9,7 +9,7 @@ from typing import Optional, Tuple
 from config import logger
 
 REEL_PATTERNS = [
-    re.compile(r"(?:https?://)?(?:www\.)?instagram\.com/reel/([A-Za-z0-9_\-]+)", re.IGNORECASE),
+    re.compile(r"(?:https?://)?(?:www\.)?instagram\.com/(?:reels?|tv)/([A-Za-z0-9_\-]+)", re.IGNORECASE),
     re.compile(r"(?:https?://)?(?:www\.)?instagram\.com/share/reel/([A-Za-z0-9_\-]+)", re.IGNORECASE),
 ]
 
@@ -170,3 +170,26 @@ def normalize_reel_url(url: str) -> Optional[str]:
 
 def is_valid_reel_url(url: str) -> bool:
     return normalize_instagram_url(url) is not None
+
+
+INSTAGRAM_URL_IN_TEXT_PATTERN = re.compile(
+    r"https?://(?:www\.|m\.)?instagram\.com/[^\s<>\"']+",
+    re.IGNORECASE,
+)
+
+
+def extract_instagram_url_from_text(text: str) -> Optional[str]:
+    """
+    Finds the first Instagram media URL (Reel, Story, Highlight, Post, or Share link)
+    anywhere inside a text message and returns its normalized canonical URL.
+    """
+    if not text or not isinstance(text, str):
+        return None
+
+    for match in INSTAGRAM_URL_IN_TEXT_PATTERN.finditer(text):
+        raw_url = match.group(0).rstrip(".,);!?'\"")
+        normalized = normalize_instagram_url(raw_url)
+        if normalized:
+            return normalized
+
+    return normalize_instagram_url(text.strip())

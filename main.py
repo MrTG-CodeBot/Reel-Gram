@@ -190,7 +190,7 @@ def main() -> None:
 
         global registration_bot
         from telegram_bot.registration_bot import RegistrationBot
-        registration_bot = RegistrationBot()
+        registration_bot = RegistrationBot(instagram_client=instagram_client)
         registration_bot.start()
 
         logger.info("Service running. Press Ctrl+C to terminate.")
