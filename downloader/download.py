@@ -342,6 +342,7 @@ def _ensure_telegram_compatible_audio(files: List[Path]) -> List[Path]:
 
     ffmpeg_exe = get_ffmpeg_executable()
     if not ffmpeg_exe:
+        logger.warning("FFmpeg not available; skipping Telegram AAC-LC audio remux.")
         return files
 
     processed: List[Path] = []
@@ -367,8 +368,16 @@ def _ensure_telegram_compatible_audio(files: List[Path]) -> List[Path]:
                     pass
                 processed.append(out_path)
                 continue
+        except subprocess.CalledProcessError as e:
+            err_tail = e.stderr.decode("utf-8", errors="ignore")[-300:] if e.stderr else str(e)
+            logger.warning(f"Audio compatibility remux failed for {f.name}: {err_tail}")
+            if out_path.exists():
+                try:
+                    out_path.unlink()
+                except Exception:
+                    pass
         except Exception as e:
-            logger.debug(f"Audio compatibility remux skipped for {f.name}: {e}")
+            logger.warning(f"Audio compatibility remux skipped for {f.name}: {e}")
             if out_path.exists():
                 try:
                     out_path.unlink()

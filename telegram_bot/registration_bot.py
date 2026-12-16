@@ -51,6 +51,7 @@ from config import (
     ADMIN_IDS,
     is_admin,
     LOG_CHANNEL_ID,
+    LOGS_DIR,
     logger
 )
 
@@ -285,6 +286,55 @@ async def developer_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         [InlineKeyboardButton("🔙 Back to Menu", callback_data="show_start")]
     ]
     await update.message.reply_text(text, reply_markup=InlineKeyboardMarkup(keyboard), parse_mode="HTML")
+
+# Logs command (admin only)
+async def logs_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Sends recent application logs or the full log file to bot administrators."""
+    if not update.effective_user or not update.message:
+        return
+    if not is_admin(update.effective_user.id):
+        await update.message.reply_text("⛔ This command is restricted to bot administrators.")
+        return
+
+    log_path = LOGS_DIR / "app.log"
+    if not log_path.exists() or log_path.stat().st_size == 0:
+        await update.message.reply_text("📄 No log entries found yet.")
+        return
+
+    arg = context.args[0].strip().lower() if context.args else ""
+    if arg == "file":
+        with open(log_path, "rb") as lf:
+            await update.message.reply_document(
+                document=lf,
+                filename="app.log",
+                caption=f"📄 <b>Full Application Log</b> ({_format_size(log_path.stat().st_size)})",
+                parse_mode="HTML",
+            )
+        return
+
+    line_count = 40
+    if arg.isdigit():
+        line_count = max(1, min(int(arg), 200))
+
+    try:
+        with open(log_path, "r", encoding="utf-8", errors="replace") as lf:
+            lines = lf.readlines()
+        tail_text = "".join(lines[-line_count:]).strip()
+        if not tail_text:
+            await update.message.reply_text("📄 Log file is empty.")
+            return
+
+        if len(tail_text) > 3800:
+            tail_text = tail_text[-3800:]
+
+        await update.message.reply_text(
+            f"📄 <b>Recent Logs (last {min(line_count, len(lines))} lines):</b>\n<pre>{html.escape(tail_text)}</pre>",
+            parse_mode="HTML",
+        )
+    except Exception as e:
+        logger.error(f"Error reading logs in /logs command: {e}")
+        await update.message.reply_text(f"❌ Failed to read logs: {e}")
+
 
 # Stats command (admin only)
 async def stats_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -1565,6 +1615,7 @@ class RegistrationBot:
         self.app.add_handler(CommandHandler("unlink", unlink_cmd))
         self.app.add_handler(CommandHandler("stats", stats_cmd))
         self.app.add_handler(CommandHandler("users", users_cmd))
+        self.app.add_handler(CommandHandler("logs", logs_cmd))
         self.app.add_handler(CommandHandler("broadcast", broadcast_cmd))
         self.app.add_handler(CommandHandler("cancel", cancel_cmd))
         self.app.add_handler(CallbackQueryHandler(handle_callback))
